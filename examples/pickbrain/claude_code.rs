@@ -731,6 +731,87 @@ pub fn ingest_claude_code(db: &mut DB, skip_session: Option<&str>) -> Result<(us
     Ok((session_count, memory_count, authored_count, config_count))
 }
 
+fn ingest_global_memory_file(db: &mut DB, path: &Path, mtime_ms: i64) -> Result<bool> {
+    let raw = fs::read_to_string(path)?;
+    if raw.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let path_str = path.to_string_lossy();
+    let uuid = Uuid::new_v5(
+        &CLAUDE_CODE_NAMESPACE,
+        format!("global-memory:{path_str}").as_bytes(),
+    );
+
+    let body_text = if raw.starts_with("---\n") {
+        if let Some(end) = raw[4..].find("\n---\n") {
+            raw[4 + end + 5..].to_string()
+        } else {
+            raw.clone()
+        }
+    } else {
+        raw.clone()
+    };
+
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let header = format!("[global-memory] {stem}\n");
+    let mut bodies = vec![header];
+    bodies.extend(split_markdown(&body_text));
+    let lengths: Vec<usize> = bodies.iter().map(|b| b.chars().count()).collect();
+    let body = bodies.join("");
+
+    if body.trim().is_empty() {
+        return Ok(false);
+    }
+
+    let metadata = serde_json::json!({
+        "source": "global-memories",
+        "project": "global",
+        "path": path_str,
+        "mtime_ms": mtime_ms,
+    })
+    .to_string();
+
+    db.add_doc(&uuid, None, &metadata, &body, Some(lengths))?;
+    Ok(true)
+}
+
+pub fn ingest_global_memories(db: &mut DB) -> Result<usize> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let memories_dir = PathBuf::from(&home).join(".claude/memories");
+    if !memories_dir.is_dir() {
+        return Ok(0);
+    }
+
+    // Note: no watermark optimization here — add_doc is upsert and embeddings dedupe
+    // by content hash, so re-walking is safe but not optimally fast.
+    let mut count = 0usize;
+    let mut stack = vec![memories_dir];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "md") {
+                let mtime_ms = file_mtime_ms(&path).unwrap_or(0);
+                match ingest_global_memory_file(db, &path, mtime_ms) {
+                    Ok(true) => count += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        log::warn!("failed to ingest global memory {}: {e}", path.display());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -107,6 +107,12 @@ fn ingest(db_name: &PathBuf, skip_session: Option<&str>, stale_ms: i64, types: &
         (0, 0, 0, 0)
     };
 
+    let global_memories = if want("global-memories") {
+        claude_code::ingest_global_memories(&mut db)?
+    } else {
+        0
+    };
+
     let codex_sessions = if want("codex") {
         codex::ingest_codex(&mut db)?
     } else {
@@ -119,13 +125,13 @@ fn ingest(db_name: &PathBuf, skip_session: Option<&str>, stale_ms: i64, types: &
         0
     };
 
-    let total = sessions + memories + authored + configs + codex_sessions + slack_conversations;
+    let total = sessions + memories + authored + configs + global_memories + codex_sessions + slack_conversations;
     if total == 0 {
         eprintln!("No new sessions to ingest.");
         return Ok(false);
     }
     eprintln!(
-        "ingested {sessions} claude sessions, {codex_sessions} codex sessions, {slack_conversations} slack conversations, {memories} memory files, {authored} authored files, {configs} config files"
+        "ingested {sessions} claude sessions, {codex_sessions} codex sessions, {slack_conversations} slack conversations, {memories} memory files, {authored} authored files, {configs} config files, {global_memories} global memory files"
     );
     Ok(true)
 }
@@ -1684,6 +1690,7 @@ fn main() -> Result<()> {
     let mut exclude_sessions: Vec<String> = Vec::new();
     let mut since_ms: Option<i64> = None;
     let mut type_filter: Vec<String> = Vec::new();
+    let mut db_override: Option<PathBuf> = None;
     let mut num_results: Option<usize> = None;
     let mut dump_session: Option<String> = None;
     let mut turns_range: Option<String> = None;
@@ -1711,7 +1718,8 @@ fn main() -> Result<()> {
                 eprintln!("  --exclude-current    exclude the calling session");
                 eprintln!("  --session ID         search within a session, channel, or thread");
                 eprintln!("  --since 24h|7d|2w    only search recent history");
-                eprintln!("  --type claude,slack  filter by source (claude, codex, slack)");
+                eprintln!("  --type claude,slack  filter by source (claude, codex, slack, global-memories)");
+                eprintln!("  --db PATH            override database path (default: ~/.pickbrain/pickbrain.db)");
                 eprintln!("  -n N                 number of results (0=unlimited, default: unlimited in TUI, 20 in pipe)");
                 eprintln!("  --dm                 only DMs (Slack)");
                 eprintln!("  --no-dm              exclude DMs (Slack)");
@@ -1770,6 +1778,11 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            "--db" => {
+                if let Some(val) = iter.next() {
+                    db_override = Some(PathBuf::from(val));
+                }
+            }
             "-n" => {
                 if let Some(val) = iter.next() {
                     num_results = Some(val.parse().unwrap_or(0));
@@ -1820,7 +1833,10 @@ fn main() -> Result<()> {
         eprintln!("pickbrain {} — Copyright (c) 2026 Dropbox Inc.", env!("CARGO_PKG_VERSION"));
     }
 
-    let db_name = db_path();
+    let db_name = db_override.clone().unwrap_or_else(db_path);
+    if let Some(parent) = db_name.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
     let assets = assets_path();
 
     // Migrate DB from old location (~/.claude/pickbrain.db)
